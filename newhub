@@ -1,0 +1,375 @@
+-- Solar-adapted build (combat, fast attack & core state preserved)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
+local TeleportService = game:GetService("TeleportService")
+local Lighting = game:GetService("Lighting")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+if not LocalPlayer.Character then
+	LocalPlayer.CharacterAdded:Wait()
+end
+
+local function safeWaitChild(parent, name, timeout)
+	if not parent then
+		return nil
+	end
+	local found = parent:FindFirstChild(name)
+	if found then
+		return found
+	end
+	local ok, res = pcall(function()
+		return parent:WaitForChild(name, timeout or 15)
+	end)
+	return ok and res or nil
+end
+
+-- Базовые переменные и флаги мира
+ply = Players
+plr = LocalPlayer
+replicated = ReplicatedStorage
+TW = TweenService
+Enemies = safeWaitChild(Workspace, "Enemies", 15) or Workspace:FindFirstChild("Enemies")
+Characters = safeWaitChild(Workspace, "Characters", 15) or Workspace:FindFirstChild("Characters")
+vim1 = VirtualInputManager
+vim2 = VirtualUser
+RunSer = RunService
+
+BringConnections = {}
+BossList = {}
+MaterialList = {}
+NPCList = {}
+
+shouldTween = false
+getgenv().OnFarm = false
+getgenv().AutoMaterial = false
+NextIs = false
+senth = false
+senth2 = false
+SoulGuitar = false
+KenTest = true
+debug = false
+Brazier1 = false
+Brazier2 = false
+Brazier3 = false
+Sec = 0.1
+ClickState = 0
+Num_self = 25
+
+World1 = game.PlaceId == 2753915549 or game.PlaceId == 85211729168715
+World2 = game.PlaceId == 4442272183 or game.PlaceId == 79091703265657
+World3 = game.PlaceId == 7449423635 or game.PlaceId == 100117331123089
+
+local function getRoot()
+	local char = LocalPlayer.Character
+	return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("RootPart"))
+end
+
+Root = getRoot()
+LocalPlayer.CharacterAdded:Connect(function(char)
+	Root = char:WaitForChild("HumanoidRootPart", 10)
+end)
+
+function Marines()
+	pcall(function()
+		replicated.Remotes.CommF_:InvokeServer("SetTeam", "Marines")
+	end)
+end
+
+function Pirates()
+	pcall(function()
+		replicated.Remotes.CommF_:InvokeServer("SetTeam", "Pirates")
+	end)
+end
+
+-- Отключение тряски камеры
+pcall(function()
+	local util = ReplicatedStorage:FindFirstChild("Util")
+	local shakerModule = util and util:FindFirstChild("CameraShaker")
+	if shakerModule then
+		local shaker = require(shakerModule)
+		if shaker and shaker.Stop then
+			shaker:Stop()
+		end
+	end
+end)
+
+-- Поиск ближайшей цели (NPC/игроки/морские боссы)
+local function get_Monster(maxDist)
+	local radius = maxDist or 60
+	local root = getRoot()
+	if not root then
+		return false, nil
+	end
+
+	if Enemies then
+		for _, child in ipairs(Enemies:GetChildren()) do
+			local hum = child:FindFirstChildOfClass("Humanoid")
+			local hrp = child:FindFirstChild("HumanoidRootPart")
+			local targetPart = child:FindFirstChild("UpperTorso") or child:FindFirstChild("Head") or hrp
+			if hum and hum.Health > 0 and hrp and targetPart then
+				if (hrp.Position - root.Position).Magnitude <= radius then
+					return true, targetPart.Position, child
+				end
+			end
+		end
+	end
+
+	local seaBeasts = Workspace:FindFirstChild("SeaBeasts")
+	if seaBeasts then
+		for _, child in ipairs(seaBeasts:GetChildren()) do
+			local hrp = child:FindFirstChild("HumanoidRootPart")
+			local health = child:FindFirstChild("Health")
+			if hrp and health and health.Value > 0 then
+				if (hrp.Position - root.Position).Magnitude <= radius then
+					return true, hrp.Position, child
+				end
+			end
+		end
+	end
+
+	return false, nil
+end
+
+-- Модуль быстрого удара и регистрации попаданий (адаптировано под Solar)
+local modules = safeWaitChild(ReplicatedStorage, "Modules", 15)
+local net = modules and safeWaitChild(modules, "Net", 15)
+
+local CombatEngine = {
+	Rate = 0.05,
+	Range = 60,
+	Enabled = true,
+	SecretRemote = nil,
+	SecretAttr = nil
+}
+
+local function hookSecretRemote()
+	local folders = {
+		ReplicatedStorage:FindFirstChild("Util"),
+		ReplicatedStorage:FindFirstChild("Common"),
+		ReplicatedStorage:FindFirstChild("Remotes"),
+		ReplicatedStorage:FindFirstChild("Assets"),
+		ReplicatedStorage:FindFirstChild("FX")
+	}
+
+	for _, folder in ipairs(folders) do
+		if folder then
+			for _, child in ipairs(folder:GetChildren()) do
+				if child:IsA("RemoteEvent") and child:GetAttribute("Id") then
+					CombatEngine.SecretRemote = child
+					CombatEngine.SecretAttr = child:GetAttribute("Id")
+				end
+			end
+
+			folder.ChildAdded:Connect(function(child)
+				if child:IsA("RemoteEvent") and child:GetAttribute("Id") then
+					CombatEngine.SecretRemote = child
+					CombatEngine.SecretAttr = child:GetAttribute("Id")
+				end
+			end)
+		end
+	end
+end
+
+hookSecretRemote()
+
+function CombatEngine:IsAlive(model)
+	local hum = model and model:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0
+end
+
+function CombatEngine:GetNearbyTargets(originModel, container)
+	local results = {}
+	if not originModel or not container then
+		return results
+	end
+
+	local pivotPos = originModel:GetPivot().Position
+	for _, entity in ipairs(container:GetChildren()) do
+		if entity ~= originModel and self:IsAlive(entity) then
+			local hrp = entity:FindFirstChild("HumanoidRootPart")
+			if hrp and (hrp.Position - pivotPos).Magnitude <= self.Range then
+				table.insert(results, entity)
+			end
+		end
+	end
+	return results
+end
+
+function CombatEngine:GetAllTargets(character)
+	local combined = {}
+	for _, t in ipairs(self:GetNearbyTargets(character, Enemies)) do
+		table.insert(combined, t)
+	end
+	for _, t in ipairs(self:GetNearbyTargets(character, Characters)) do
+		table.insert(combined, t)
+	end
+	return combined
+end
+
+function CombatEngine:BuildHitTable(targets)
+	local hitTable = {}
+	local firstPart = nil
+	local limbs = {
+		"RightLowerArm",
+		"RightUpperArm",
+		"LeftLowerArm",
+		"LeftUpperArm",
+		"RightHand",
+		"LeftHand",
+		"Head"
+	}
+
+	for _, model in ipairs(targets) do
+		if not model:GetAttribute("IsBoat") then
+			local chosenPart = model:FindFirstChild(limbs[math.random(#limbs)])
+				or model:FindFirstChild("Head")
+				or model.PrimaryPart
+				or model:FindFirstChild("HumanoidRootPart")
+
+			if chosenPart and chosenPart:IsA("BasePart") then
+				table.insert(hitTable, { model, chosenPart })
+				if not firstPart then
+					firstPart = chosenPart
+				end
+			end
+		end
+	end
+
+	return hitTable, firstPart
+end
+
+function CombatEngine:SendAttack(hitTable, primaryPart)
+	if not net or #hitTable == 0 or not primaryPart then
+		return
+	end
+
+	local reAttack = net:FindFirstChild("RE/RegisterAttack")
+	local reHit = net:FindFirstChild("RE/RegisterHit")
+	local seedRemote = net:FindFirstChild("seed")
+
+	pcall(function()
+		if reAttack then
+			reAttack:FireServer(0)
+		end
+		if reHit then
+			reHit:FireServer(primaryPart, hitTable, {})
+		end
+	end)
+
+	-- Поддержка обфусцированного RemoteEvent при наличии seed и атрибута Id
+	if self.SecretRemote and self.SecretAttr and seedRemote and bit32 then
+		pcall(function()
+			local seed = seedRemote:InvokeServer()
+			if type(seed) == "number" then
+				local xorShift = math.floor((Workspace:GetServerTimeNow() / 10) % 10) + 1
+				local encodedName = string.gsub("RE/RegisterHit", ".", function(ch)
+					return string.char(bit32.bxor(string.byte(ch), xorShift))
+				end)
+				local token = bit32.bxor(self.SecretAttr + 909090, seed * 2)
+				local remoteObj = (type(cloneref) == "function") and cloneref(self.SecretRemote) or self.SecretRemote
+				remoteObj:FireServer(encodedName, token, primaryPart, hitTable)
+			end
+		end)
+	end
+end
+
+function CombatEngine:Execute()
+	if not self.Enabled then
+		return
+	end
+
+	local character = LocalPlayer.Character
+	if not character then
+		return
+	end
+
+	local tool = character:FindFirstChildOfClass("Tool")
+	if not tool then
+		return
+	end
+
+	local wType = tool:GetAttribute("WeaponType")
+	if wType ~= "Melee" and wType ~= "Sword" and tool.ToolTip ~= "Blox Fruit" and tool.ToolTip ~= "Gun" then
+		return
+	end
+
+	local targets = self:GetAllTargets(character)
+	if #targets == 0 then
+		return
+	end
+
+	local hitTable, primaryPart = self:BuildHitTable(targets)
+	if #hitTable == 0 or not primaryPart then
+		return
+	end
+
+	pcall(function()
+		tool:Activate()
+	end)
+
+	self:SendAttack(hitTable, primaryPart)
+
+	if tool.ToolTip == "Blox Fruit" then
+		local leftClickRemote = tool:FindFirstChild("LeftClickRemote")
+		if leftClickRemote and leftClickRemote:IsA("RemoteEvent") then
+			pcall(function()
+				leftClickRemote:FireServer(primaryPart.Position, 1, true)
+				leftClickRemote:FireServer(false)
+			end)
+		end
+	end
+end
+
+-- Совместимость со старыми вызовами в скрипте
+AttackNoCoolDown = function()
+	pcall(function()
+		CombatEngine:Execute()
+	end)
+end
+
+t54 = CombatEngine
+t55 = {
+	Execute = function()
+		CombatEngine:Execute()
+	end
+}
+
+-- Запуск боевого цикла
+task.spawn(function()
+	while task.wait(CombatEngine.Rate) do
+		if getgenv().OnFarm or getgenv().AutoMaterial or _G.Seriality or CombatEngine.Enabled then
+			pcall(function()
+				CombatEngine:Execute()
+			end)
+		end
+	end
+end)
+
+RunService.Heartbeat:Connect(function()
+	if getgenv().OnFarm or getgenv().AutoMaterial or _G.Seriality then
+		pcall(function()
+			CombatEngine:Execute()
+		end)
+	end
+end)
+
+pcall(function()
+	if lib and lib.Notify then
+		lib:Notify({
+			Title = "Banana Hub (Solar)",
+			Description = "Combat & core loaded",
+			Icon = "rbxassetid://5009915795",
+			Duration = 5
+		})
+	end
+end)
